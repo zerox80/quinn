@@ -388,7 +388,7 @@ impl Connection {
 
         // OnPacketsLost
         if !lost_packets.is_empty() {
-            let old_bytes_in_flight = self.path.in_flight.bytes;
+            let mut lost_active_ack_eliciting = false;
             self.stats.path.lost_packets += lost_packets.len() as u64;
             self.stats.path.lost_bytes += size_of_lost_packets;
             trace!(
@@ -409,6 +409,8 @@ impl Connection {
                     self.orig_rem_cid,
                 );
 
+                let in_flight = self.path.is_in_flight(&info);
+                lost_active_ack_eliciting |= in_flight;
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
@@ -419,13 +421,15 @@ impl Connection {
                     active_non_probe_lost = true;
                 }
 
-                self.spaces[pn_space].lost_packets.insert(
-                    packet,
-                    LostPacket {
-                        path_generation: info.path_generation,
-                        time_sent: info.time_sent,
-                    },
-                );
+                if in_flight {
+                    self.spaces[pn_space].lost_packets.insert(
+                        packet,
+                        LostPacket {
+                            path_generation: info.path_generation,
+                            time_sent: info.time_sent,
+                        },
+                    );
+                }
             }
 
             if active_non_probe_lost && self.path.mtud.black_hole_detected(now) {
@@ -436,15 +440,11 @@ impl Connection {
                 self.datagrams().drop_oversized();
             }
 
-            // Don't apply a congestion penalty for lost ack-only packets. Only losses on the
-            // *active* path change `self.path.in_flight.bytes` and populate
-            // `active_largest_lost_sent` (see `remove_in_flight`), so a previous path's losses after
-            // migration never reach the active path's congestion controller. The `if let` keeps this
-            // robust against a panic should that invariant ever be weakened by a refactor.
-            let lost_active_ack_eliciting = old_bytes_in_flight != self.path.in_flight.bytes;
+            // Only packets in flight on the active path can trigger a congestion penalty or
+            // a later spurious-loss response. ACK-only packets and previous-path losses do neither.
             debug_assert!(
                 !lost_active_ack_eliciting || active_largest_lost_sent.is_some(),
-                "active-path in-flight bytes changed without recording an active-path loss",
+                "active-path packet lost without recording an active-path loss time",
             );
 
             if let (true, Some(active_largest_lost_sent)) =

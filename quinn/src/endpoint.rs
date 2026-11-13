@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     str,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
@@ -68,7 +68,7 @@ impl Endpoint {
     /// address like `0.0.0.0:0` or `[::]:0`, which allow communication with any reachable IPv4 or
     /// IPv6 address respectively from an OS-assigned port.
     ///
-    /// If an IPv6 address is provided, attempts to make the socket dual-stack so as to allow
+    /// If an IPv6 wildcard is provided, attempts to make the socket dual-stack so as to allow
     /// communication with both IPv4 and IPv6 addresses. As such, calling `Endpoint::client` with
     /// the address `[::]:0` is a reasonable default to maximize the ability to connect to other
     /// address. For example:
@@ -86,7 +86,8 @@ impl Endpoint {
     ))]
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        if addr.is_ipv6()
+        if let SocketAddr::V6(v6) = addr
+            && (v6.ip().is_unspecified() || v6.ip().to_ipv4_mapped().is_some())
             && let Err(e) = socket.set_only_v6(false)
         {
             tracing::debug!(%e, "unable to make socket dual-stack");
@@ -113,7 +114,7 @@ impl Endpoint {
     /// address like `0.0.0.0:0` or `[::]:0`, which allow communication with any reachable IPv4 or
     /// IPv6 address respectively from an OS-assigned port.
     ///
-    /// If an IPv6 address is provided, attempts to make the socket dual-stack so as to allow
+    /// If an IPv6 wildcard is provided, attempts to make the socket dual-stack so as to allow
     /// communication with both IPv4 and IPv6 clients. As such, calling `Endpoint::server` with
     /// the address `[::]:0` is a reasonable default to maximize the ability to accept connections
     /// from any address.
@@ -128,7 +129,8 @@ impl Endpoint {
     ))]
     pub fn server(config: ServerConfig, addr: SocketAddr) -> io::Result<Self> {
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        if addr.is_ipv6()
+        if let SocketAddr::V6(v6) = addr
+            && (v6.ip().is_unspecified() || v6.ip().to_ipv4_mapped().is_some())
             && let Err(e) = socket.set_only_v6(false)
         {
             tracing::debug!(%e, "unable to make socket dual-stack");
@@ -422,7 +424,8 @@ impl Future for EndpointDriver {
 
 impl Drop for EndpointDriver {
     fn drop(&mut self) {
-        let mut endpoint = self.0.lock_state();
+        // The driver may have panicked while holding this lock. Still notify its dependents.
+        let mut endpoint = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         endpoint.driver_lost = true;
         self.0.shared.incoming.notify_waiters();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
@@ -446,6 +449,11 @@ pub(crate) struct EndpointInner {
 impl EndpointInner {
     fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("endpoint state mutex poisoned")
+    }
+
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn state_mutex(&self) -> &Mutex<State> {
+        &self.state
     }
 
     pub(crate) fn accept(
@@ -510,7 +518,10 @@ impl EndpointInner {
     }
 
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
-        let mut state = self.lock_state();
+        // Also called by Incoming::drop, which must tolerate a driver panic.
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state.stats.refused_handshakes += 1;
         let mut response_buffer = Vec::new();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
@@ -838,7 +849,7 @@ impl Drop for EndpointRef {
             return;
         }
 
-        let endpoint = &mut *self.0.lock_state();
+        let endpoint = &mut *self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         // If the driver is about to be on its own, ensure it can shut down if the last
         // connection is gone.
         if let Some(task) = endpoint.driver.take() {
@@ -970,14 +981,14 @@ impl RecvState {
                 // Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
                 // attacker
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => {
-                    continue;
+                    self.recv_limiter.record_work(1);
                 }
                 // Ignore EMSGSIZE as we're currently not handling ICMPv4 Fragmentation Needed
                 // and ICMPv6 Packet Too Big (PTB) messages since they cannot be authenticated,
                 // and Datagram Packetization Layer Path MTU Discovery (DPLPMTUD) works without
                 // it anyways.
                 Poll::Ready(Err(e)) if is_msg_size_err(&e) => {
-                    continue;
+                    self.recv_limiter.record_work(1);
                 }
                 Poll::Ready(Err(e)) => {
                     return Err(e);
@@ -1005,4 +1016,163 @@ impl fmt::Debug for RecvState {
 struct PollProgress {
     /// Whether datagram handling was interrupted early by the work limiter for fairness
     keep_going: bool,
+}
+
+#[cfg(all(
+    test,
+    any(unix, windows),
+    feature = "runtime-tokio",
+    any(feature = "ring", feature = "aws-lc-rs")
+))]
+mod tests {
+    use std::{
+        net::UdpSocket,
+        panic::{AssertUnwindSafe, catch_unwind},
+        pin::pin,
+    };
+
+    use udp::Transmit;
+
+    use super::*;
+    use crate::runtime::TokioRuntime;
+
+    #[test]
+    fn endpoint_driver_panic_does_not_abort() {
+        let endpoint = EndpointRef::new(
+            Box::new(PanickingSocket),
+            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true),
+            false,
+            Arc::new(TokioRuntime),
+        );
+        let mut incoming = pin!(endpoint.shared.incoming.notified());
+        let mut idle = pin!(endpoint.shared.idle.notified());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            // Own the driver inside the catch boundary so that it is dropped during unwinding.
+            let mut driver = pin!(EndpointDriver(endpoint.clone()));
+            let _ = driver.as_mut().poll(&mut cx);
+        }))
+        .unwrap_err();
+
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"receive panic"));
+        assert!(endpoint.state.is_poisoned());
+        assert!(endpoint.state.lock().unwrap_err().into_inner().driver_lost);
+        assert!(incoming.as_mut().poll(&mut cx).is_ready());
+        assert!(idle.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn ignored_receive_errors_respect_work_budget() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let size_error = socket
+            .send_to(&vec![0; 65_536], socket.local_addr().unwrap())
+            .unwrap_err();
+        assert!(is_msg_size_err(&size_error));
+
+        for error in [io::ErrorKind::ConnectionReset.into(), size_error] {
+            let mut endpoint =
+                proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut state = RecvState::new(tx, 1, &endpoint);
+            let now = Instant::now();
+
+            // Calibrate the next receive cycles to allow two work items each.
+            state.recv_limiter.start_cycle(|| now);
+            state.recv_limiter.record_work(2);
+            state.recv_limiter.finish_cycle(|| now + RECV_TIME_BOUND);
+
+            let mut socket = ErrorSocket {
+                error,
+                remaining: 5,
+            };
+            let mut sender = socket.create_sender();
+            let mut cx = Context::from_waker(Waker::noop());
+            for (remaining, keep_going) in [(3, true), (1, true), (0, false)] {
+                state.recv_limiter.start_cycle(|| now);
+                let progress = state
+                    .poll_socket(
+                        &mut cx,
+                        &mut endpoint,
+                        &mut socket,
+                        &mut sender,
+                        &TokioRuntime,
+                        now,
+                    )
+                    .unwrap();
+                state.recv_limiter.finish_cycle(|| now);
+                assert_eq!(socket.remaining, remaining);
+                assert_eq!(progress.keep_going, keep_going);
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanickingSocket;
+
+    impl AsyncUdpSocket for PanickingSocket {
+        fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+            Box::pin(UnusedSender)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            panic!("receive panic");
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ErrorSocket {
+        error: io::Error,
+        remaining: usize,
+    }
+
+    impl AsyncUdpSocket for ErrorSocket {
+        fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+            Box::pin(UnusedSender)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            if self.remaining == 0 {
+                return Poll::Pending;
+            }
+            self.remaining -= 1;
+            Poll::Ready(Err(match self.error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => self.error.kind().into(),
+            }))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnusedSender;
+
+    impl UdpSender for UnusedSender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            _transmit: &Transmit<'_>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            unreachable!("ignored receive errors must not produce responses")
+        }
+    }
 }
